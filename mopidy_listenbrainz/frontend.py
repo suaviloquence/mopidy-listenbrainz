@@ -60,6 +60,8 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
         if self.playlists_update_timer:
             self.playlists_update_timer.cancel()
 
+        self.lb.cancel_token_validation()
+
     def import_playlists(self) -> None:
         logger.info("Importing ListenBrainz playlists")
 

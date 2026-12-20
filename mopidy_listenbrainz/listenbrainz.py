@@ -1,4 +1,5 @@
 import datetime
+import json
 import logging
 import threading
 import time
@@ -22,9 +23,6 @@ LIST_PLAYLIST_CREATED_FOR_ENDPOINT = "/1/user/{user}/playlists/createdfor"
 PLAYLIST_ENDPOINT = "/1/playlist/{playlist_id}"
 SUBMIT_LISTEN_ENDPOINT = "/1/submit-listens"
 VALIDATE_TOKEN_ENDPOINT = "/1/validate-token"
-
-# Musicbrainz resources
-MUSICBRAINZ_PLAYLIST_EXTENSION_URL = "https://musicbrainz.org/doc/jspf#playlist"
 
 MAX_TOKEN_VALIDATION_ATTEMPTS = 5
 
@@ -112,6 +110,7 @@ class Listenbrainz(object):
             user_agent=f"{dist.name}/{dist.version}",
         )
 
+        self._token_validation_timer: threading.Timer | None = None
         self._validated_token_callback = validated_token_callback
         self._token_validated = False
         self._token_validation_attempts = 0
@@ -121,7 +120,7 @@ class Listenbrainz(object):
         return self._token_validated
 
     @token_validated.setter
-    def token_validated(self, value: bool):
+    def token_validated(self, value: bool) -> None:
         if self._token_validated != value:
             self._token_validated = value
             if self._token_validated:
@@ -129,7 +128,16 @@ class Listenbrainz(object):
 
     def schedule_token_validation(self, *, delay: float = 1.0) -> None:
         logger.debug(f"Scheduling token validation in {delay}s")
-        threading.Timer(delay, self.validate_token).start()
+        if self._token_validation_timer is not None:
+            self._token_validation_timer.cancel()
+
+        self._token_validation_timer = threading.Timer(
+            delay, self.validate_token
+        ).start()
+
+    def cancel_token_validation(self) -> None:
+        if self._token_validation_timer is not None:
+            self._token_validation_timer.cancel()
 
     def validate_token(self) -> None:
         response = self.client.get(
@@ -142,6 +150,7 @@ class Listenbrainz(object):
         self._token_validation_attempts += 1
         try:
             check_response_status(response)
+            parsed_response = response.json()
         except ConnectError:
             logger.warning("Failed to connect to ListenBrainz service")
 
@@ -158,7 +167,6 @@ class Listenbrainz(object):
         except _RequestError:
             parsed_response = None
         else:
-            parsed_response = response.json()
             self.user_name = parsed_response.get("user_name")
 
         if parsed_response is None:

@@ -60,7 +60,8 @@ def get_http_client(proxy_config, user_agent):
     client = httpx.Client(
         proxy=httpclient.format_proxy(proxy_config),
         headers={
-            "user-agent": full_user_agent,
+            "User-Agent": full_user_agent,
+            "Accept": "application/json",
         },
     )
     return client
@@ -151,7 +152,7 @@ class Listenbrainz(object):
         try:
             check_response_status(response)
             parsed_response = response.json()
-        except ConnectError:
+        except (ConnectError, json.decoder.JSONDecodeError):
             logger.warning("Failed to connect to ListenBrainz service")
 
             if self._token_validation_attempts == MAX_TOKEN_VALIDATION_ATTEMPTS:

@@ -1,15 +1,17 @@
 import datetime
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from importlib.metadata import distribution
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urlparse
 
 
 from mopidy import httpclient
 
 import httpx
+from httpcore import ConnectError
 
 from . import __version__
 
@@ -23,6 +25,8 @@ VALIDATE_TOKEN_ENDPOINT = "/1/validate-token"
 
 # Musicbrainz resources
 MUSICBRAINZ_PLAYLIST_EXTENSION_URL = "https://musicbrainz.org/doc/jspf#playlist"
+
+MAX_TOKEN_VALIDATION_ATTEMPTS = 5
 
 
 @dataclass
@@ -89,7 +93,14 @@ class Listenbrainz(object):
 
     user_name: Optional[str]
 
-    def __init__(self, token: str, url: str, proxy_config: Any) -> None:
+    def __init__(
+        self,
+        token: str,
+        url: str,
+        proxy_config: Any,
+        *,
+        validated_token_callback: Callable[None, None],
+    ) -> None:
         self.token = token
         self.url = url
 
@@ -101,10 +112,26 @@ class Listenbrainz(object):
             user_agent=f"{dist.name}/{dist.version}",
         )
 
-        if not self.validate_token():
-            raise RuntimeError(f"Token {token} is not valid")
+        self._validated_token_callback = validated_token_callback
+        self._token_validated = False
+        self._token_validation_attempts = 0
 
-    def validate_token(self) -> bool:
+    @property
+    def token_validated(self) -> bool:
+        return self._token_validated
+
+    @token_validated.setter
+    def token_validated(self, value: bool):
+        if self._token_validated != value:
+            self._token_validated = value
+            if self._token_validated:
+                self._validated_token_callback()
+
+    def schedule_token_validation(self, *, delay: float = 1.0) -> None:
+        logger.debug(f"Scheduling token validation in {delay}s")
+        threading.Timer(delay, self.validate_token).start()
+
+    def validate_token(self) -> None:
         response = self.client.get(
             url=f"https://{self.url}{VALIDATE_TOKEN_ENDPOINT}",
             headers={
@@ -112,14 +139,36 @@ class Listenbrainz(object):
             },
         )
 
+        self._token_validation_attempts += 1
         try:
             check_response_status(response)
-        except _RequestError:
-            return False
+        except ConnectError:
+            logger.warning("Failed to connect to ListenBrainz service")
 
-        parsed_response = response.json()
-        self.user_name = parsed_response.get("user_name")
-        return parsed_response.get("valid")
+            if self._token_validation_attempts == MAX_TOKEN_VALIDATION_ATTEMPTS:
+                raise RuntimeError(
+                    "Aborting token validation after "
+                    f"{MAX_TOKEN_VALIDATION_ATTEMPTS} attempts"
+                )
+            else:
+                self.schedule_token_validation(
+                    delay=2**self._token_validation_attempts
+                )
+                return
+        except _RequestError:
+            parsed_response = None
+        else:
+            parsed_response = response.json()
+            self.user_name = parsed_response.get("user_name")
+
+        if parsed_response is None:
+            raise RuntimeError("Failed to validate token")
+
+        if not parsed_response.get("valid"):
+            raise RuntimeError("Token is not valid")
+
+        self.token_validated = True
+        logger.debug("Token validated")
 
     def submit_listen(
         self,
@@ -129,6 +178,10 @@ class Listenbrainz(object):
         musicbrainz_id: str = "",
         now_playing: bool = False,
     ) -> None:
+        if not self.token_validated:
+            logger.warning("Skipping listen submit until token is validated")
+            return
+
         if track == "" or artist == "":
             logger.debug("Won't submit listen for partially known track")
             return
@@ -177,6 +230,10 @@ class Listenbrainz(object):
 
         The "created for" endpoint list recommendation playlists; It
         is defined in ``LIST_PLAYLIST_CREATED_FOR_ENDPOINT``."""
+        if not self.token_validated:
+            logger.warning("Skipping playlist collect until token is validated")
+            return []
+
         if self.user_name is None:
             logger.warning("No playlist created for unknown user!")
             return []
@@ -236,6 +293,9 @@ class Listenbrainz(object):
         identifiers found in the DTO ``tracks`` field.
 
         """
+        if not self.token_validated:
+            return None
+
         playlist_id = playlist_identifier_to_id(playlist_identifier)
         if playlist_id is None:
             logger.warning(

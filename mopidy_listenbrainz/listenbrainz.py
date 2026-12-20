@@ -167,8 +167,8 @@ class Listenbrainz(object):
         if not parsed_response.get("valid"):
             raise RuntimeError("Token is not valid")
 
-        self.token_validated = True
         logger.debug("Token validated")
+        self.token_validated = True
 
     def submit_listen(
         self,

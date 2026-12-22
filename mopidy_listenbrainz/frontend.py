@@ -102,7 +102,7 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
             logger.debug("Stopping playlists import")
             self.interrupt_playlists_import.set()
             self.playlists_import_timer.cancel()
-            self.playlists_import_timer.join()
+            self.playlists_import_timer.join(timeout=5.0)
             self.playlists_import_timer = None
 
     def import_playlists(self) -> None:

@@ -112,6 +112,8 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
             self._import_playlists()
         except PlaylistImportCancelled:
             logger.info("Playlist import cancelled")
+        except Exception as e:
+            logger.error("Unexpected error in playlist import", exc_info=e)
         else:
             self.schedule_playlists_import()
 

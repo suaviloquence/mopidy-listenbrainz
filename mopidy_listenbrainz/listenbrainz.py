@@ -64,7 +64,7 @@ def get_http_client(proxy_config, user_agent):
             "Accept": "application/json",
         },
     )
-    return client
+    return ListenBrainzThrottle(client)
 
 
 class _RequestError(Exception):
@@ -84,6 +84,103 @@ def check_response_status(response: httpx.Response) -> None:
         logger.warning(f"Unhandled status code {response.status_code}")
 
     raise _RequestError
+
+
+class ListenBrainzThrottle:
+    """Introduce delay between requests to ListenBrainz to avoid rate-limit.
+
+    A minimal delay of 1s is applied between requests.
+
+    When a response is received and the requests budget is 0 (header
+    ``X-RateLimit-Remaining``) or the status is 429 (too many
+    requests), the delay is the value read in the
+    ``X-RateLimit-Reset-In`` header. Otherwise the delay is the header
+    value divided by the budget.
+
+    On response status 429 (too many requests) and 503 (service
+    unavailable), the request is retried with a maximum of 3
+    retries. If the delay wasn't read from the headers, an exponential
+    delay is applied."""
+
+    max_retries = 3
+    max_delay = 30.0
+    min_delay = 1.0
+
+    def __init__(self, client: httpx.Client) -> None:
+        self._lock = threading.Lock()
+        self._last_request: float | None = None
+        self._delay = 0.0
+        self._client = client
+
+    def close(self) -> None:
+        self._client.close()
+
+    def get(self, url: httpx.URL | str, **kwargs) -> httpx.Response:
+        return self._call_method(self._client.get, url, **kwargs)
+
+    def post(self, url: httpx.URL | str, **kwargs) -> httpx.Response:
+        return self._call_method(self._client.post, url, **kwargs)
+
+    def _wait(self) -> None:
+        if self._last_request is None:
+            return
+
+        ellapsed = time.monotonic() - self._last_request
+        remaining = self._delay - ellapsed
+
+        if remaining > 0:
+            logger.debug(f"Waiting for {remaining}")
+            time.sleep(remaining)
+
+    def _call_method(
+        self, method: Callable[..., httpx.Response], url: httpx.URL, **kwargs
+    ) -> httpx.Response:
+        with self._lock:
+            for attempt in range(self.max_retries + 1):
+                self._wait()
+
+                response = method(url, **kwargs)
+                self._last_request = time.monotonic()
+
+                delay = self._recommended_delay(response)
+                if delay is None:
+                    if response.status_code in (429, 503):
+                        delay = 2**attempt
+                    else:
+                        delay = self.min_delay
+
+                self._delay = max(self.min_delay, min(delay, self.max_delay))
+
+                if response.status_code == 429:
+                    logger.warning("Got rate-limited by ListenBrainz")
+
+                retry = response.status_code in (429, 503)
+                if not retry or attempt == self.max_retries:
+                    return response
+                response.close()
+
+    @staticmethod
+    def _recommended_delay(response: httpx.Response) -> float | None:
+        try:
+            budget = int(response.headers["X-RateLimit-Remaining"])
+        except (KeyError, ValueError):
+            budget = None
+
+        window_end: float | None = None
+        if "X-RateLimit-Reset-In" in response.headers:
+            raw_window_end = response.headers["X-RateLimit-Reset-In"]
+            try:
+                window_end = float(raw_window_end)
+            except ValueError:
+                logger.debug(
+                    f"Failed to instantiate float from {raw_window_end}"
+                )
+
+        if window_end is not None:
+            if budget == 0 or response.status_code == 429:
+                return window_end
+            return window_end / budget if budget is not None else None
+        return None
 
 
 class Listenbrainz(object):

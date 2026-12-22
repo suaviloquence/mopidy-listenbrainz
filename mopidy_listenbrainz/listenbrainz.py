@@ -127,7 +127,6 @@ class ListenBrainzThrottle:
         remaining = self._delay - ellapsed
 
         if remaining > 0:
-            logger.debug(f"Waiting for {remaining}")
             time.sleep(remaining)
 
     def _call_method(
@@ -170,9 +169,7 @@ class ListenBrainzThrottle:
             try:
                 window_end = float(raw_window_end)
             except ValueError:
-                logger.debug(
-                    f"Failed to instantiate float from {raw_window_end}"
-                )
+                pass
 
         if window_end is not None:
             if budget == 0 or response.status_code == 429:

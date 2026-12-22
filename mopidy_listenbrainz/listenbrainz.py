@@ -75,11 +75,9 @@ def check_response_status(response: httpx.Response) -> None:
     if response.status_code == 200:
         return
     elif response.status_code == 400:
-        logger.warning(f"Bad request {response.json()}")
+        logger.warning("Bad request")
     elif response.status_code == 401:
         logger.warning("Unauthorized request")
-    elif response.status_code == 429:
-        logger.warning("Too many requests")
     else:
         logger.warning(f"Unhandled status code {response.status_code}")
 
@@ -326,7 +324,6 @@ class Listenbrainz(object):
         payload = [listen]
 
         response = self.client.post(
-            # hardcode https?
             url=f"https://{self.url}{SUBMIT_LISTEN_ENDPOINT}",
             json={
                 "listen_type": "single" if not now_playing else "playing_now",
@@ -361,9 +358,19 @@ class Listenbrainz(object):
                 "Authorization": f"Token {self.token}",
             },
         )
-        check_response_status(response)
+        try:
+            check_response_status(response)
+            parsed_response = response.json()
+        except json.JSONDecodeError:
+            logger.warn(
+                "Failed to decode response %s %s",
+                response.status_code,
+                response.headers.get("content-type"),
+            )
+            return []
+        except _RequestError:
+            return []
 
-        parsed_response = response.json()
         playlists: List[PlaylistData] = []
         found_playlists: List[str] = []
         for dto in parsed_response.get("playlists", []):
@@ -428,10 +435,17 @@ class Listenbrainz(object):
         )
         try:
             check_response_status(response)
+            parsed_response = response.json()
+        except json.JSONDecodeError:
+            logger.warn(
+                "Failed to decode response %s %s",
+                response.status_code,
+                response.headers.get("content-type"),
+            )
+            return None
         except _RequestError:
             return None
 
-        parsed_response = response.json()
         dto = parsed_response.get("playlist", {})
         name = dto.get("title")
         if name is None:

@@ -64,7 +64,7 @@ def get_http_client(proxy_config, user_agent):
             "Accept": "application/json",
         },
     )
-    return client
+    return ListenBrainzThrottle(client)
 
 
 class _RequestError(Exception):
@@ -75,15 +75,113 @@ def check_response_status(response: httpx.Response) -> None:
     if response.status_code == 200:
         return
     elif response.status_code == 400:
-        logger.warning(f"Bad request {response.json()}")
+        logger.warning("Bad request")
     elif response.status_code == 401:
         logger.warning("Unauthorized request")
-    elif response.status_code == 429:
-        logger.warning("Too many requests")
     else:
         logger.warning(f"Unhandled status code {response.status_code}")
 
     raise _RequestError
+
+
+class ListenBrainzThrottle:
+    """Introduce delay between requests to ListenBrainz to avoid rate-limit.
+
+    A minimal delay of 1s is applied between requests.
+
+    When a response is received and the requests budget is 0 (header
+    ``X-RateLimit-Remaining``) or the status is 429 (too many
+    requests), the delay is the value read in the
+    ``X-RateLimit-Reset-In`` header. Otherwise the delay is the header
+    value divided by the budget.
+
+    On response status 429 (too many requests) and 503 (service
+    unavailable), the request is retried with a maximum of 3
+    retries. If the delay wasn't read from the headers, an exponential
+    delay is applied."""
+
+    max_retries = 3
+    max_delay = 30.0
+    min_delay = 1.0
+
+    def __init__(self, client: httpx.Client) -> None:
+        self._lock = threading.Lock()
+        self._last_request: float | None = None
+        self._delay = 0.0
+        self._client = client
+
+    def close(self) -> None:
+        self._client.close()
+
+    def get(self, url: httpx.URL | str, **kwargs) -> httpx.Response:
+        return self._call_method(self._client.get, url, **kwargs)
+
+    def post(self, url: httpx.URL | str, **kwargs) -> httpx.Response:
+        return self._call_method(self._client.post, url, **kwargs)
+
+    def _wait(self) -> None:
+        if self._last_request is None:
+            return
+
+        ellapsed = time.monotonic() - self._last_request
+        remaining = self._delay - ellapsed
+
+        if remaining > 0:
+            time.sleep(remaining)
+
+    def _call_method(
+        self, method: Callable[..., httpx.Response], url: httpx.URL, **kwargs
+    ) -> httpx.Response:
+        with self._lock:
+            for attempt in range(self.max_retries + 1):
+                self._wait()
+
+                try:
+                    response = method(url, **kwargs)
+                except httpx.TransportError as e:
+                    self._last_request = time.monotonic()
+                    if attempt == self.max_retries:
+                        raise
+                    logger.warning(f"Transport error, will retry: {e!r}")
+                    self._delay = max(
+                        self.min_delay,
+                        min(4.0 ** (attempt + 1), self.max_delay),
+                    )
+                    continue
+
+                self._last_request = time.monotonic()
+                delay = self._recommended_delay(response)
+                if delay is None:
+                    if response.status_code in (429, 503):
+                        delay = 4.0 ** (attempt + 1)
+                    else:
+                        delay = self.min_delay
+
+                self._delay = max(self.min_delay, min(delay, self.max_delay))
+
+                if response.status_code == 429:
+                    logger.warning("Got rate-limited by ListenBrainz")
+
+                retry = response.status_code in (429, 503)
+                if not retry or attempt == self.max_retries:
+                    return response
+                response.close()
+
+    @staticmethod
+    def _recommended_delay(response: httpx.Response) -> float | None:
+        window_end: float | None = None
+        if "X-RateLimit-Reset-In" in response.headers:
+            raw_window_end = response.headers["X-RateLimit-Reset-In"]
+            try:
+                window_end = float(raw_window_end)
+            except ValueError:
+                pass
+
+        # don't check the budget (X-RateLimit-Remaining) since it's
+        # over-estimated and leads to transport errors
+        if window_end is not None:
+            return window_end
+        return None
 
 
 class Listenbrainz(object):
@@ -229,7 +327,6 @@ class Listenbrainz(object):
         payload = [listen]
 
         response = self.client.post(
-            # hardcode https?
             url=f"https://{self.url}{SUBMIT_LISTEN_ENDPOINT}",
             json={
                 "listen_type": "single" if not now_playing else "playing_now",
@@ -264,9 +361,19 @@ class Listenbrainz(object):
                 "Authorization": f"Token {self.token}",
             },
         )
-        check_response_status(response)
+        try:
+            check_response_status(response)
+            parsed_response = response.json()
+        except json.JSONDecodeError:
+            logger.warn(
+                "Failed to decode response %s %s",
+                response.status_code,
+                response.headers.get("content-type"),
+            )
+            return []
+        except _RequestError:
+            return []
 
-        parsed_response = response.json()
         playlists: List[PlaylistData] = []
         found_playlists: List[str] = []
         for dto in parsed_response.get("playlists", []):
@@ -331,10 +438,17 @@ class Listenbrainz(object):
         )
         try:
             check_response_status(response)
+            parsed_response = response.json()
+        except json.JSONDecodeError:
+            logger.warn(
+                "Failed to decode response %s %s",
+                response.status_code,
+                response.headers.get("content-type"),
+            )
+            return None
         except _RequestError:
             return None
 
-        parsed_response = response.json()
         dto = parsed_response.get("playlist", {})
         name = dto.get("title")
         if name is None:

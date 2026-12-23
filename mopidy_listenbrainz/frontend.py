@@ -113,7 +113,7 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
         except PlaylistImportCancelled:
             logger.info("Playlist import cancelled")
         except Exception as e:
-            logger.error("Unexpected error in playlist import", exc_info=e)
+            logger.error(f"Unexpected error in playlist import, {e!r}")
         else:
             self.schedule_playlists_import()
 
@@ -222,9 +222,14 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
             found_tracks = [t for r in results for t in r.tracks]
             if len(found_tracks) == 0:
                 # retrieve track information from MB
-                mb_recording_query = musicbrainzngs.get_recording_by_id(
-                    track_mbid, includes=["artists"]
-                )
+                try:
+                    mb_recording_query = musicbrainzngs.get_recording_by_id(
+                        track_mbid, includes=["artists"]
+                    )
+                except musicbrainzngs.musicbrainz.MusicBrainzError as e:
+                    logger.warning(f"Failed to request MusicBrainz, {e!r}")
+                    continue
+
                 if mb_recording_query and mb_recording_query["recording"]:
                     mb_recording = mb_recording_query["recording"]
 

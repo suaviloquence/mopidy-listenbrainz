@@ -1,7 +1,7 @@
 import logging
 import time
 from datetime import datetime, timedelta
-from threading import Timer
+from threading import Event, Timer
 from typing import List, Tuple
 
 import musicbrainzngs
@@ -16,6 +16,10 @@ from .listenbrainz import Listenbrainz, PlaylistData
 logger = logging.getLogger(__name__)
 
 
+class PlaylistImportCancelled(Exception):
+    pass
+
+
 class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
     lb: Listenbrainz
 
@@ -24,8 +28,9 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
         self.config = config
         self.library = core.library
         self.playlists = core.playlists
-        self.playlists_update_timer = None
         self.last_start_time = None
+        self.playlists_import_timer: Timer | None = None
+        self.interrupt_playlists_import = Event()
 
     def on_start(self):
         musicbrainzngs.set_useragent(
@@ -60,12 +65,57 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
         self.lb.schedule_token_validation()
 
     def on_stop(self):
-        if self.playlists_update_timer:
-            self.playlists_update_timer.cancel()
-
+        self.stop_playlists_import()
         self.lb.cancel_token_validation()
+        self.lb = None
+
+    def schedule_playlists_import(self) -> None:
+        """Schedule a import of playlists.
+
+        The ``import_playlists()`` method is called in a dedicated
+        thread inherited from a timer, stored in
+        ``playlists_import_timer``.
+
+        There's a one week delay or no delay, depending on whether
+        ``playlists_import_timer`` is not None when the function is
+        called.
+
+        This method is thread-safe. It is called from the thread
+        performing the import to obtain a periodic import."""
+        if self.playlists_import_timer is None:
+            timer_interval = 0
+        else:
+            now = datetime.now()
+            days_until_next_monday = 7 - now.weekday()
+            timer_interval = timedelta(
+                days=days_until_next_monday
+            ).total_seconds()
+
+        logger.debug(f"Playlist update scheduled in {timer_interval} seconds")
+        self.playlists_import_timer = Timer(
+            timer_interval, self.import_playlists
+        )
+        self.playlists_import_timer.start()
+
+    def stop_playlists_import(self) -> None:
+        if self.playlists_import_timer is not None:
+            logger.debug("Stopping playlists import")
+            self.interrupt_playlists_import.set()
+            self.playlists_import_timer.cancel()
+            self.playlists_import_timer.join(timeout=5.0)
+            self.playlists_import_timer = None
 
     def import_playlists(self) -> None:
+        # method meant to be called in a dedicated thread (eg a timer)
+        # to allow the pikka actor to process events
+        try:
+            self._import_playlists()
+        except PlaylistImportCancelled:
+            logger.info("Playlist import cancelled")
+        else:
+            self.schedule_playlists_import()
+
+    def _import_playlists(self) -> None:
         logger.info("Importing ListenBrainz playlists")
 
         import_count = 0
@@ -85,6 +135,9 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
         )
 
         for playlist_data in playlist_datas:
+            if self.interrupt_playlists_import.is_set():
+                raise PlaylistImportCancelled()
+
             source = playlist_data.playlist_id
             playlist_uri = Uri(
                 f"{recommendation_playlist_uri_prefix}:{playlist_data.playlist_id}"
@@ -134,13 +187,14 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
                 )
 
         for playlist in filtered_existing_playlists.values():
+            if self.interrupt_playlists_import.is_set():
+                raise PlaylistImportCancelled()
             logger.debug(f"Deletion of obsolete playlist {playlist.uri!r}")
             self.playlists.delete(playlist.uri)
 
         logger.info(
             f"Successfully imported ListenBrainz playlists: {import_count}"
         )
-        self._schedule_playlists_import()
 
     def _collect_playlist_tracks(
         self, playlist_data: PlaylistData
@@ -154,6 +208,9 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
         )
 
         for track_mbid in playlist_data.track_mbids:
+            if self.interrupt_playlists_import.is_set():
+                raise PlaylistImportCancelled()
+
             # try in the library first by MB id
             query = self.library.search(
                 {"musicbrainz_trackid": [track_mbid]}, uris=search_schemes_mbid
@@ -188,16 +245,6 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
 
             tracks.append(found_tracks[0])
         return tuple(tracks)
-
-    def _schedule_playlists_import(self):
-        now = datetime.now()
-        days_until_next_monday = 7 - now.weekday()
-        timer_interval = timedelta(days=days_until_next_monday).total_seconds()
-        logger.debug(f"Playlist update scheduled in {timer_interval} seconds")
-        self.playlists_update_timer = Timer(
-            timer_interval, self.import_playlists
-        )
-        self.playlists_update_timer.start()
 
     def track_playback_started(self, tl_track):
         track = tl_track.track

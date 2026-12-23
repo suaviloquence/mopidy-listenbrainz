@@ -87,6 +87,13 @@ def check_response_status(response: httpx.Response) -> None:
 
 
 class Listenbrainz(object):
+    """ListenBrainz client.
+
+    The ``submit_listen()`` and ``list_playlists_created_for_user()``
+    method are thread safe.
+
+    """
+
     token: str
     url: str
 
@@ -115,6 +122,9 @@ class Listenbrainz(object):
         self._validated_token_callback = validated_token_callback
         self._token_validated = False
         self._token_validation_attempts = 0
+
+    def __del__(self):
+        self.client.close()
 
     @property
     def token_validated(self) -> bool:

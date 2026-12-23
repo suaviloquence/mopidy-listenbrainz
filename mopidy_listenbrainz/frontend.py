@@ -32,14 +32,8 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
             __dist_name__, __version__, __author_contact__
         )
 
-        self.lb = Listenbrainz(
-            self.config["listenbrainz"]["token"],
-            self.config["listenbrainz"]["url"],
-            self.config["proxy"],
-        )
-        logger.debug("Listenbrainz token valid!")
-
         if self.config["listenbrainz"].get("import_playlists", False):
+            validated_token_callback = self.schedule_playlists_import
             search_schemes = self.config["listenbrainz"].get(
                 "search_schemes", ["local:"]
             )
@@ -54,12 +48,22 @@ class ListenbrainzFrontend(pykka.ThreadingActor, CoreListener):
                     "favorite backend"
                 )
                 logger.warning(msg)
+        else:
+            validated_token_callback = None
 
-            self.import_playlists()
+        self.lb = Listenbrainz(
+            self.config["listenbrainz"]["token"],
+            self.config["listenbrainz"]["url"],
+            self.config["proxy"],
+            validated_token_callback=validated_token_callback,
+        )
+        self.lb.schedule_token_validation()
 
     def on_stop(self):
         if self.playlists_update_timer:
             self.playlists_update_timer.cancel()
+
+        self.lb.cancel_token_validation()
 
     def import_playlists(self) -> None:
         logger.info("Importing ListenBrainz playlists")

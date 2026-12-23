@@ -144,7 +144,7 @@ class ListenBrainzThrottle:
                         raise
                     logger.warning(f"Transport error, will retry: {e!r}")
                     self._delay = max(
-                        self.min_delay, min(2.0**attempt, self.max_delay)
+                        self.min_delay, min(4.0**(attempt + 1), self.max_delay)
                     )
                     continue
 
@@ -152,7 +152,7 @@ class ListenBrainzThrottle:
                 delay = self._recommended_delay(response)
                 if delay is None:
                     if response.status_code in (429, 503):
-                        delay = 2.0**attempt
+                        delay = 4.0**(attempt + 1)
                     else:
                         delay = self.min_delay
 
@@ -168,11 +168,6 @@ class ListenBrainzThrottle:
 
     @staticmethod
     def _recommended_delay(response: httpx.Response) -> float | None:
-        try:
-            budget = int(response.headers["X-RateLimit-Remaining"])
-        except (KeyError, ValueError):
-            budget = None
-
         window_end: float | None = None
         if "X-RateLimit-Reset-In" in response.headers:
             raw_window_end = response.headers["X-RateLimit-Reset-In"]
@@ -181,10 +176,10 @@ class ListenBrainzThrottle:
             except ValueError:
                 pass
 
+        # don't check the budget (X-RateLimit-Remaining) since it's
+        # over-estimated and leads to transport errors
         if window_end is not None:
-            if budget == 0 or response.status_code == 429:
-                return window_end
-            return window_end / budget if budget is not None else None
+            return window_end
         return None
 
 

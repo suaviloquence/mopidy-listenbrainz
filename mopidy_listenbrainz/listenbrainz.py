@@ -98,7 +98,7 @@ class Listenbrainz(object):
         url: str,
         proxy_config: Any,
         *,
-        validated_token_callback: Callable[None, None],
+        validated_token_callback: Callable[None, None] | None,
     ) -> None:
         self.token = token
         self.url = url
@@ -124,7 +124,7 @@ class Listenbrainz(object):
     def token_validated(self, value: bool) -> None:
         if self._token_validated != value:
             self._token_validated = value
-            if self._token_validated:
+            if self._token_validated and self._validated_token_callback:
                 self._validated_token_callback()
 
     def schedule_token_validation(self, *, delay: float = 1.0) -> None:

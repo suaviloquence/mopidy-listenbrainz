@@ -144,7 +144,8 @@ class ListenBrainzThrottle:
                         raise
                     logger.warning(f"Transport error, will retry: {e!r}")
                     self._delay = max(
-                        self.min_delay, min(4.0**(attempt + 1), self.max_delay)
+                        self.min_delay,
+                        min(4.0 ** (attempt + 1), self.max_delay),
                     )
                     continue
 
@@ -152,7 +153,7 @@ class ListenBrainzThrottle:
                 delay = self._recommended_delay(response)
                 if delay is None:
                     if response.status_code in (429, 503):
-                        delay = 4.0**(attempt + 1)
+                        delay = 4.0 ** (attempt + 1)
                     else:
                         delay = self.min_delay
 

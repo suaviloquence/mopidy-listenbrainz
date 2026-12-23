@@ -136,13 +136,23 @@ class ListenBrainzThrottle:
             for attempt in range(self.max_retries + 1):
                 self._wait()
 
-                response = method(url, **kwargs)
-                self._last_request = time.monotonic()
+                try:
+                    response = method(url, **kwargs)
+                except httpx.TransportError as e:
+                    self._last_request = time.monotonic()
+                    if attempt == self.max_retries:
+                        raise
+                    logger.warning(f"Transport error, will retry: {e!r}")
+                    self._delay = max(
+                        self.min_delay, min(2.0**attempt, self.max_delay)
+                    )
+                    continue
 
+                self._last_request = time.monotonic()
                 delay = self._recommended_delay(response)
                 if delay is None:
                     if response.status_code in (429, 503):
-                        delay = 2**attempt
+                        delay = 2.0**attempt
                     else:
                         delay = self.min_delay
 
